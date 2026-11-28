@@ -30,13 +30,18 @@ class Commands(private val a: Context) {
     private val am = a.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var pending: Triple<String, String, String>? = null // number, body, name
 
-    private val alias = mapOf(
-        "व्हाट्सएप" to "whatsapp", "वाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "व्हाट्स ऐप" to "whatsapp",
-        "यूट्यूब" to "youtube", "यू ट्यूब" to "youtube", "इंस्टाग्राम" to "instagram", "फेसबुक" to "facebook",
-        "टेलीग्राम" to "telegram", "जीमेल" to "gmail", "क्रोम" to "chrome", "कैमरा" to "camera",
-        "सेटिंग्स" to "settings", "सेटिंग" to "settings", "गैलरी" to "gallery", "कैलकुलेटर" to "calculator",
-        "फोनपे" to "phonepe", "पेटीएम" to "paytm", "स्पॉटिफाई" to "spotify", "गूगल" to "google",
-        "मैप्स" to "maps", "मैप" to "map", "ओपन" to "open", "बैटरी" to "battery"
+    private val alias = listOf(
+        "यू ट्यूब" to "youtube", "यूट्यूब" to "youtube", "युट्यूब" to "youtube", "यूटयूब" to "youtube", "युटुब" to "youtube", "यूट्यूब" to "youtube", "यूटूब" to "youtube",
+        "व्हाट्स एप" to "whatsapp", "व्हाट्सएप" to "whatsapp", "वाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "वॉट्सएप" to "whatsapp", "व्हाट्सअप" to "whatsapp", "वाट्सऐप" to "whatsapp", "व्हाट्स ऐप" to "whatsapp",
+        "इंस्टाग्राम" to "instagram", "इन्स्टाग्राम" to "instagram", "इंस्टा" to "instagram",
+        "फ़ेसबुक" to "facebook", "फेसबुक" to "facebook", "टेलीग्राम" to "telegram", "टेलिग्राम" to "telegram",
+        "जीमेल" to "gmail", "क्रोम" to "chrome", "कैमरा" to "camera", "कैमेरा" to "camera",
+        "सेटिंग्स" to "settings", "सेटिंग" to "settings", "गैलरी" to "gallery", "कैलकुलेटर" to "calculator", "कैल्कुलेटर" to "calculator",
+        "फोन पे" to "phonepe", "फोनपे" to "phonepe", "पेटीएम" to "paytm", "पे टीएम" to "paytm", "गूगल पे" to "google pay",
+        "स्पॉटिफाई" to "spotify", "स्पोटीफाई" to "spotify", "स्नैपचैट" to "snapchat", "ट्विटर" to "twitter",
+        "अमेज़न" to "amazon", "अमेजन" to "amazon", "फ्लिपकार्ट" to "flipkart", "प्ले स्टोर" to "play store",
+        "कॉन्टैक्ट्स" to "contacts", "फाइल्स" to "files", "क्लॉक" to "clock", "घड़ी" to "clock",
+        "गूगल" to "google", "मैप्स" to "maps", "मैप" to "map", "ओपन" to "open", "बैटरी" to "battery"
     )
 
     private val junk = setOf(
@@ -212,7 +217,13 @@ class Commands(private val a: Context) {
         if (tk("open", "kholo", "khol", "launch") || has("खोलो", "खोल दो", "खोलिए")) {
             val name = strip(s, junk)
             if (name.isBlank()) return "कौन सा ऐप खोलूँ?"
-            return if (openApp(name)) "$name खोल रही हूँ।" else "$name ऐप नहीं मिला।"
+            if (openApp(name)) return "$name खोल रही हूँ।"
+            return if (name.any { it in '\u0900'..'\u097F' }) null else "$name ऐप नहीं मिला।"
+        }
+        // sirf app ka naam bola ho (jaise "instagram") to seedha kholo
+        if (toks.size <= 3) {
+            val n = strip(s, junk)
+            if (n.isNotBlank() && n.none { it in '\u0900'..'\u097F' } && openApp(n)) return "$n खोल रही हूँ।"
         }
         return null
     }

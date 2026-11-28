@@ -105,9 +105,12 @@ class KiaraService : Service() {
         else startForeground(1, n)
     }
 
-    private fun wakeWords(): List<String> =
-        (prefs.getString("wake", Core.DEFAULT_WAKE) ?: Core.DEFAULT_WAKE)
+    private fun wakeWords(): List<String> {
+        val l = (prefs.getString("wake", Core.DEFAULT_WAKE) ?: Core.DEFAULT_WAKE)
             .lowercase().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        // Hindi recognizer Devanagari deta hai, isliye kiara ke saath uske hindi roop bhi jodo
+        return if (l.contains("kiara")) (l + Core.DEFAULT_WAKE.split(",")).distinct() else l
+    }
 
     private fun assistantName(): String =
         (wakeWords().firstOrNull() ?: "kiara").replaceFirstChar { it.uppercase() }
@@ -242,7 +245,7 @@ class KiaraService : Service() {
 
     private fun askAi(q: String) {
         val key = prefs.getString("key", "").orEmpty()
-        if (key.isBlank()) { say("AI के लिए ऐप खोलकर सेटिंग में API key डालिए।"); return }
+        if (key.isBlank()) { say("इस काम के लिए AI की API key चाहिए। ऐप में ⚙ दबाकर key डालिए, या ऐप का नाम English में बोलिए।"); return }
         Core.setStatus("सोच रही हूँ... 💭"); overlay?.state("💭")
         history.put(JSONObject().put("role", "user").put("content", q))
         while (history.length() > 10) history.remove(0)
