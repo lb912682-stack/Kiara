@@ -46,6 +46,7 @@ class KiaraService : Service() {
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
+    private lateinit var pr: Prefs
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
@@ -70,6 +71,8 @@ class KiaraService : Service() {
         super.onCreate()
         instance = this
         prefs = getSharedPreferences("kiara", MODE_PRIVATE)
+        pr = Prefs(this)
+        Core.attach(this)
         commands = Commands(this)
         tools = Tools(this, commands, ui)
         startAsForeground()
@@ -123,7 +126,7 @@ class KiaraService : Service() {
         if (speaking) { tts.stop(); speaking = false }
         awakeUntil = System.currentTimeMillis() + 10000
         Core.setStatus("बोलिए... 🎧")
-        overlay?.state("🎤")
+        mood("listening", "🎤")
         if (!listening) startListening()
     }
 
@@ -131,13 +134,8 @@ class KiaraService : Service() {
     private fun initTts() {
         tts = TextToSpeech(this) { st ->
             if (st != TextToSpeech.SUCCESS) { Core.setStatus("TTS शुरू नहीं हुआ"); return@TextToSpeech }
-            tts.language = Locale("hi", "IN")
-            val all = tts.voices?.filter { it.locale.language == "hi" } ?: emptyList()
-            val offline = all.filter { !it.isNetworkConnectionRequired }.ifEmpty { all }
-            val v = offline.firstOrNull { it.name.contains("hia") || it.name.contains("hic") || it.name.contains("female", true) } ?: offline.firstOrNull()
-            if (v != null) tts.voice = v
-            tts.setPitch(1.3f)
-            tts.setSpeechRate(0.93f)
+            ttsReady = true
+            applyVoice()
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) { ui.post { afterSpeak() } }
@@ -149,9 +147,28 @@ class KiaraService : Service() {
         }
     }
 
+    /** Settings se chuni hui awaaz, pitch aur speed lagao. */
+    fun applyVoice() {
+        if (!ttsReady) return
+        val want = pr.get("voice")
+        val all = tts.voices?.toList() ?: emptyList()
+        var v = if (want.isNotBlank()) all.firstOrNull { it.name == want } else null
+        if (v == null) {
+            val hi = all.filter { it.locale.language == "hi" }
+            val offline = hi.filter { !it.isNetworkConnectionRequired }.ifEmpty { hi }
+            v = offline.firstOrNull { it.name.contains("hia") || it.name.contains("hic") || it.name.contains("female", true) } ?: offline.firstOrNull()
+        }
+        tts.language = Locale("hi", "IN")
+        if (v != null) tts.voice = v
+        tts.setPitch(pr.getF("pitch", 1.3f))
+        tts.setSpeechRate(pr.getF("rate", 0.93f))
+    }
+
+    private fun mood(state: String, emoji: String) { overlay?.state(emoji); Core.setOrb(state) }
+
     fun say(t: String) {
         Core.add(t, false)
-        overlay?.state("💬")
+        mood("speaking", "💬")
         if (!ttsReady) { afterSpeak(); return }
         speaking = true
         stopListening()
@@ -161,7 +178,7 @@ class KiaraService : Service() {
 
     private fun afterSpeak() {
         speaking = false
-        overlay?.state("🌸")
+        mood("idle", "🌸")
         awakeUntil = System.currentTimeMillis() + 10000      // conversation mode: follow-up bina naam ke
         Core.setStatus("सुन रही हूँ... \"${assistantName()}\" बोलकर बुलाइए")
         ui.postDelayed({ startListening() }, 400)
@@ -199,7 +216,7 @@ class KiaraService : Service() {
         if (recognizer == null) recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(rl) }
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, pr.get("stt", "hi-IN"))
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
         }
         listening = true
@@ -236,7 +253,7 @@ class KiaraService : Service() {
         if (toks.size <= 3 && toks.any { it in setOf("stop", "ruko", "रुको", "chup", "चुप") }) {
             tts.stop(); speaking = false; awakeUntil = 0; say("ठीक है।"); return
         }
-        val key = prefs.getString("key", "").orEmpty()
+        val key = pr.provider()
         val compound = Regex("(\\band\\b|\\bthen\\b|\\baur\\b|\\bphir\\b|और|फिर|,)").containsMatchIn(low)
         if (key.isNotBlank() && compound) { askAi(raw); return }
         val reply = try { commands.handle(raw) } catch (e: Exception) { "माफ़ कीजिए, ये काम नहीं हो पाया।" }
@@ -244,9 +261,9 @@ class KiaraService : Service() {
     }
 
     private fun askAi(q: String) {
-        val key = prefs.getString("key", "").orEmpty()
-        if (key.isBlank()) { say("इस काम के लिए AI की API key चाहिए। ऐप में ⚙ दबाकर key डालिए, या ऐप का नाम English में बोलिए।"); return }
-        Core.setStatus("सोच रही हूँ... 💭"); overlay?.state("💭")
+        val key = pr.provider()
+        if (key.isBlank()) { say("इस काम के लिए AI चाहिए। ऐप में Settings, फिर Connections में Gemini या Groq की free key डालिए।"); return }
+        Core.setStatus("सोच रही हूँ... 💭"); mood("thinking", "💭")
         history.put(JSONObject().put("role", "user").put("content", q))
         while (history.length() > 10) history.remove(0)
         while (history.length() > 0 && history.getJSONObject(0).getString("role") != "user") history.remove(0)
@@ -254,7 +271,7 @@ class KiaraService : Service() {
         val mem = tools.memoryText()
         val name = assistantName()
         Thread {
-            val r = Ai.agent(key, name, snap, mem, tools.schema) { n, i -> tools.run(n, i) }
+            val r = Ai.agent(pr, name, snap, mem, tools.schema) { n, i -> tools.run(n, i) }
             ui.post {
                 r.onSuccess { t ->
                     history.put(JSONObject().put("role", "assistant").put("content", t))

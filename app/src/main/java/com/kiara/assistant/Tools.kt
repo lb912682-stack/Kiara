@@ -12,7 +12,10 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.provider.AlarmClock
+import android.provider.Settings
 import android.telecom.TelecomManager
 import android.view.KeyEvent
 import org.json.JSONArray
@@ -58,6 +61,11 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
         put(tool("press", "Phone ka button dabao.", JSONObject().put("key", str("back, home, recents ya notifications")), listOf("key")))
         put(tool("remember", "User ki koi zaroori baat hamesha ke liye yaad rakho (naam, pasand, rishte, routine).", JSONObject().put("note", str("yaad rakhne wali baat")), listOf("note")))
         put(tool("forget_memory", "Saari yaadein mita do (sirf user ke kehne par)."))
+        put(tool("open_settings", "Phone ki settings ka page kholo (wifi, bluetooth, display, sound, battery, location, apps ya general).", JSONObject().put("page", str("wifi, bluetooth, display, sound, battery, location, apps")), listOf("page")))
+        put(tool("copy_text", "Text ko clipboard par copy karo.", JSONObject().put("text", str("text")), listOf("text")))
+        put(tool("list_files", "Kiara folder mein save ki hui files (notes, code) ki list."))
+        put(tool("read_file", "Kiara folder ki ek file padho.", JSONObject().put("name", str("file ka naam")), listOf("name")))
+        for (k in 0 until Web.schema.length()) put(Web.schema.getJSONObject(k))
         put(tool("delegate", "Kai sub-agents ek saath bhejo, har ek web par alag research karega (max 4). Bade ya kai-hisson wale sawal ke liye.",
             JSONObject().put("tasks", JSONObject().put("type", "array").put("items", JSONObject().put("type", "string")).put("description", "har sub-agent ka alag kaam")), listOf("tasks")))
         put(tool("look_at_screen", "Screen ka screenshot lekar dekho ki usme kya hai aur sawal ka jawab do (Accessibility ON honi chahiye).", JSONObject().put("question", str("screen ke baare mein sawal")), listOf("question")))
@@ -78,6 +86,7 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
     fun run(name: String, input: JSONObject): String {
         when (name) {
             "delegate" -> return delegate(input)
+            "weather", "wiki" -> return Web.run(name, input)
             "look_at_screen" -> return look(input)
             "write_file" -> return writeFile(input)
         }
@@ -150,6 +159,28 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
             val lvl = (b?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1) * 100 / (b?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100)
             "time=" + SimpleDateFormat("h:mm a, EEEE d MMMM yyyy", Locale.ENGLISH).format(Date()) + ", battery=$lvl%"
         }
+        "open_settings" -> {
+            val act = when (i.getString("page")) {
+                "wifi" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                "display" -> Settings.ACTION_DISPLAY_SETTINGS
+                "sound" -> Settings.ACTION_SOUND_SETTINGS
+                "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+                "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+                else -> Settings.ACTION_SETTINGS
+            }
+            ok(c.go(Intent(act)))
+        }
+        "copy_text" -> {
+            (a.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("kiara", i.getString("text")))
+            "copied"
+        }
+        "list_files" -> (dir().list()?.joinToString(", ") ?: "").ifBlank { "koi file nahi" }
+        "read_file" -> {
+            val f = java.io.File(dir(), i.getString("name").replace(Regex("[^A-Za-z0-9._-]"), "_"))
+            if (f.exists()) f.readText().take(3000) else "file nahi mili"
+        }
         "read_screen" -> screen { it.readScreen() }
         "tap" -> screen { it.tap(i.getString("text")) }
         "type_text" -> screen { it.typeText(i.getString("text")) }
@@ -175,13 +206,13 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
         return if ((a.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).endCall()) "ended" else "no active call"
     }
 
-    private fun key() = prefs.getString("key", "").orEmpty()
+    private fun dir() = java.io.File(a.getExternalFilesDir(null), "Kiara").apply { mkdirs() }
 
     private fun delegate(i: JSONObject): String {
         val arr = i.getJSONArray("tasks")
         val n = minOf(arr.length(), 4)
         val res = Array(n) { "" }
-        val th = (0 until n).map { k -> Thread { res[k] = Ai.research(key(), arr.getString(k)) }.also { it.start() } }
+        val th = (0 until n).map { k -> Thread { res[k] = Ai.research(Prefs(a), arr.getString(k)) }.also { it.start() } }
         th.forEach { it.join(70000) }
         return res.mapIndexed { k, r -> "Agent ${k + 1}: $r" }.joinToString("\n")
     }
@@ -189,7 +220,7 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
     private fun look(i: JSONObject): String {
         val b64 = KiaraAccess.instance?.screenshotB64()
             ?: return "screenshot nahi mila (Accessibility ON karo, Android 11+ chahiye)"
-        return Ai.vision(key(), b64, i.getString("question"))
+        return Ai.vision(Prefs(a), b64, i.getString("question"))
     }
 
     private fun writeFile(i: JSONObject): String {
