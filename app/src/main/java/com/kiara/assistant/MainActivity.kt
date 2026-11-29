@@ -293,6 +293,7 @@ class MainActivity : Activity() {
         }
         section("AI SETTINGS")
         row("🔑", "Connections", "Gemini (free), Groq (free), Claude keys") { connectionsDialog() }
+        row("🔎", "Test AI", "जाँचो कि AI चल रहा है या नहीं") { runTest() }
         row("🎙", "Voice & language", "आवाज़, pitch, speed, सुनने की भाषा") { voiceDialog() }
         row("🏷", "Name & wake word", "असिस्टेंट का नाम जिससे वो जागे") { nameDialog() }
         row("🧠", "Chats & memory", "याद रखी बातें, chat साफ़ करें") { memoryDialog() }
@@ -300,8 +301,8 @@ class MainActivity : Activity() {
         row("🎨", "Look & feel", "Character बदलो: emoji ya gallery photo") { characterDialog() }
         row("📱", "Phone control", "Screen control, तैरता बटन, permissions") { phoneDialog() }
         section("ABOUT")
-        row("ℹ", "About Kiara", "v2.0") {
-            AlertDialog.Builder(this).setTitle("Kiara v2.0")
+        row("ℹ", "About Kiara", "v2.2") {
+            AlertDialog.Builder(this).setTitle("Kiara v2.2")
                 .setMessage("Hamesha sunne wali voice assistant.\n\nFree AI: Gemini aur Groq.\nTools: phone control, mausam, Wikipedia, screen dekhna, memory, multi-agent.")
                 .setPositiveButton("OK", null).show()
         }
@@ -330,13 +331,23 @@ class MainActivity : Activity() {
         box.addView(small("Model नाम (खाली छोड़ो तो default)"))
         val mg = edit(pr.get("m_gemini"), "gemini-flash-latest")
         val mq = edit(pr.get("m_groq"), "llama-3.3-70b-versatile")
+        fun save() {
+            pr.put("provider", provs[sp.selectedItemPosition].first)
+            pr.put("gkey", g.text.toString().trim()); pr.put("qkey", q.text.toString().trim()); pr.put("key", c.text.toString().trim())
+            pr.put("m_gemini", mg.text.toString().trim()); pr.put("m_groq", mq.text.toString().trim())
+        }
         AlertDialog.Builder(this).setTitle("🔑 Connections").setView(sc)
-            .setPositiveButton("Save") { _, _ ->
-                pr.put("provider", provs[sp.selectedItemPosition].first)
-                pr.put("gkey", g.text.toString().trim()); pr.put("qkey", q.text.toString().trim()); pr.put("key", c.text.toString().trim())
-                pr.put("m_gemini", mg.text.toString().trim()); pr.put("m_groq", mq.text.toString().trim())
-                toast("सेव हो गया ✅ (AI: " + pr.provider().ifBlank { "कोई key नहीं" } + ")")
-            }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton("Save") { _, _ -> save(); toast("सेव हो गया ✅ (AI: " + pr.provider().ifBlank { "कोई key नहीं" } + ")") }
+            .setNeutralButton("Save & Test") { _, _ -> save(); runTest() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun runTest() {
+        toast("जाँच रही हूँ... कुछ सेकंड रुकें")
+        Thread {
+            val r = Ai.test(pr)
+            ui.post { AlertDialog.Builder(this).setTitle("🔎 Test result").setMessage(r).setPositiveButton("OK", null).show() }
+        }.start()
     }
 
     private fun nameDialog() {

@@ -9,6 +9,8 @@ import java.util.Date
 import java.util.Locale
 
 /** Teen AI: Claude (paid), Gemini (free), Groq (free). Teeno tool-use se phone chala sakte hain. */
+class AiErr(val code: Int, val msg: String) : Exception("HTTP $code $msg")
+
 object Ai {
     private const val WEB_TYPE = "web_search_20250305"
     private const val ANTHROPIC = "https://api.anthropic.com/v1/messages"
@@ -40,10 +42,11 @@ object Ai {
         return r
     }
 
-    private fun errMsg(t: String) = try {
-        val j = JSONObject(t); val e = j.opt("error")
-        (if (e is JSONObject) e.optString("message") else j.toString()).take(140)
-    } catch (x: Exception) { t.take(140) }
+    private fun errMsg(t: String): String = try {
+        val j = if (t.trim().startsWith("[")) JSONArray(t).getJSONObject(0) else JSONObject(t)
+        val e = j.opt("error")
+        (if (e is JSONObject) e.optString("message") else j.toString()).take(160)
+    } catch (x: Exception) { t.take(160) }
 
     private fun post(url: String, headers: Map<String, String>, body: JSONObject): JSONObject {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -53,7 +56,7 @@ object Ai {
         c.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = c.responseCode
         val txt = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
-        if (code !in 200..299) error("HTTP $code ${errMsg(txt)}")
+        if (code !in 200..299) throw AiErr(code, errMsg(txt))
         return JSONObject(txt)
     }
 
@@ -110,9 +113,15 @@ object Ai {
         val tools = JSONArray()
         for (i in 0 until schema.length()) {
             val t = schema.getJSONObject(i)
-            if (t.has("input_schema")) tools.put(JSONObject().put("type", "function").put("function",
-                JSONObject().put("name", t.getString("name")).put("description", t.getString("description"))
-                    .put("parameters", t.getJSONObject("input_schema"))))
+            if (t.has("input_schema")) {
+                val fn = JSONObject().put("name", t.getString("name")).put("description", t.getString("description"))
+                val ps = JSONObject(t.getJSONObject("input_schema").toString())
+                if ((ps.optJSONObject("properties")?.length() ?: 0) > 0) {
+                    if ((ps.optJSONArray("required")?.length() ?: 0) == 0) ps.remove("required")
+                    fn.put("parameters", ps)
+                }
+                tools.put(JSONObject().put("type", "function").put("function", fn))
+            }
         }
         val hdr = mapOf("Authorization" to "Bearer $key")
         var useTools = tools.length() > 0 && run != null
@@ -120,7 +129,7 @@ object Ai {
             val body = JSONObject().put("model", model).put("messages", msgs).put("max_tokens", 800)
             if (useTools) body.put("tools", tools)
             val resp = try { post(url, hdr, body) } catch (e: Exception) {
-                if (useTools && step == 0) { useTools = false; body.remove("tools"); post(url, hdr, body) } else throw e
+                if (useTools && step == 0 && e is AiErr && e.code == 400) { useTools = false; body.remove("tools"); post(url, hdr, body) } else throw e
             }
             val msg = resp.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
             msgs.put(msg)
@@ -141,15 +150,123 @@ object Ai {
     }
 
     // ---------- public ----------
+    private fun models(pr: Prefs, p: String): List<String> {
+        val extra = when (p) {
+            "gemini" -> listOf("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite")
+            "groq" -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b")
+            else -> listOf("claude-sonnet-5-5", "claude-haiku-5-5")
+        }
+        return (listOf(pr.get("m_ok_$p"), pr.model(p)) + extra).filter { it.isNotBlank() }.distinct()
+    }
+
+    private fun label(p: String) = when (p) { "gemini" -> "Gemini"; "groq" -> "Groq"; else -> "Claude" }
+
+    // ---- model khud dhundhna: provider se maango ki kaun se model maujood hain ----
+    private fun getJson(url: String, key: String): JSONObject {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 20000
+        c.setRequestProperty("Authorization", "Bearer $key")
+        val code = c.responseCode
+        val txt = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+        if (code !in 200..299) throw AiErr(code, errMsg(txt))
+        return JSONObject(txt)
+    }
+
+    private fun rankGemini(ids: List<String>): List<String> {
+        val re = Regex("^gemini-([0-9]+(?:\\.[0-9]+)?)-flash(-lite)?$")
+        val ranked = ids.mapNotNull { id -> re.find(id)?.let { m -> Triple(id, m.groupValues[1].toDouble(), m.groupValues[2].isEmpty()) } }
+            .sortedWith(compareByDescending<Triple<String, Double, Boolean>> { it.second }.thenByDescending { it.third })
+            .map { it.first }
+        return ranked.take(5)
+    }
+
+    private fun rankGroq(ids: List<String>): List<String> {
+        val bad = Regex("whisper|guard|tts|orpheus|playai|embed|safeguard|compound", RegexOption.IGNORE_CASE)
+        val ok = ids.filter { !bad.containsMatchIn(it) }
+        val pref = listOf("llama-3.3-70b", "gpt-oss-120b", "llama-4", "qwen", "kimi", "llama-3.1-8b", "gpt-oss-20b")
+        val ranked = pref.flatMap { k -> ok.filter { it.contains(k) } }.distinct()
+        return (ranked + ok).distinct().take(6)
+    }
+
+    private fun discover(pr: Prefs, p: String): List<String> = try {
+        if (p == "anthropic") emptyList() else {
+            val base = if (p == "gemini") "https://generativelanguage.googleapis.com/v1beta/openai/models" else "https://api.groq.com/openai/v1/models"
+            val data = getJson(base, pr.key(p)).getJSONArray("data")
+            val ids = (0 until data.length()).map { data.getJSONObject(it).getString("id").removePrefix("models/") }
+            if (p == "gemini") rankGemini(ids) else rankGroq(ids)
+        }
+    } catch (e: Exception) { emptyList() }
+
+    /** Pehle jaane-pehchane model, phir (zarurat padne par) provider ki asli list se. */
+    private fun candidates(pr: Prefs, p: String): Sequence<String> {
+        val st = models(pr, p)
+        return sequence { yieldAll(st); yieldAll(discover(pr, p).filter { it !in st }) }
+    }
+
+    /** Pehle chuna hua AI, na chale to dusre model aur dusre provider, jab tak koi chal na jaye. */
     fun agent(
         pr: Prefs, name: String, history: JSONArray, memory: String, schema: JSONArray,
         run: (String, JSONObject) -> String
     ): Result<String> = runCatching {
-        val p = pr.provider()
-        if (p.isBlank()) error("API key नहीं है")
+        val provs = pr.providers()
+        if (provs.isEmpty()) error("API key नहीं है")
         val sys = system(name) + now() + memory
-        if (p == "anthropic") loopAnthropic(pr.key(p), pr.model(p), sys, history, JSONArray(schema.toString()).put(webTool()), run, 10)
-        else loopOpenAi(url(p), pr.key(p), pr.model(p), sys, history, schema, run, 10)
+        val errs = ArrayList<String>()
+        for (p in provs) {
+            for (m in candidates(pr, p)) {
+                try {
+                    val out = if (p == "anthropic")
+                        loopAnthropic(pr.key(p), m, sys, history, JSONArray(schema.toString()).put(webTool()), run, 10)
+                    else loopOpenAi(url(p), pr.key(p), m, sys, history, schema, run, 10)
+                    pr.put("m_ok_$p", m)
+                    return@runCatching out
+                } catch (e: AiErr) {
+                    errs.add("${label(p)} $m: HTTP ${e.code} ${e.msg}")
+                    if (e.code == 401) break
+                } catch (e: Exception) {
+                    errs.add("${label(p)}: ${e.message}"); break
+                }
+            }
+        }
+        throw IllegalStateException(errs.takeLast(4).joinToString("\n"))
+    }
+
+    /** Ek chhoti jaanch: har key ke saath ek line bhejkar dekho kaun sa chal raha hai. */
+    fun test(pr: Prefs): String {
+        val provs = pr.providers()
+        if (provs.isEmpty()) return "कोई key नहीं डाली। पहले Gemini या Groq की key डालिए।"
+        val hist = JSONArray().put(JSONObject().put("role", "user").put("content", "Say OK"))
+        val sb = StringBuilder()
+        for (p in provs) {
+            var good: String? = null
+            var last = ""
+            for (m in candidates(pr, p)) {
+                try {
+                    if (p == "anthropic") loopAnthropic(pr.key(p), m, "Reply OK", hist, JSONArray(), null, 1)
+                    else loopOpenAi(url(p), pr.key(p), m, "Reply OK", hist, JSONArray(), null, 1)
+                    good = m; pr.put("m_ok_$p", m); break
+                } catch (e: AiErr) {
+                    last = "HTTP ${e.code} ${e.msg}"
+                    if (e.code == 401) break
+                } catch (e: Exception) { last = e.message ?: "error"; break }
+            }
+            sb.append(label(p)).append(": ").append(if (good != null) "✅ चल रहा है ($good)" else "❌ $last").append("\n\n")
+        }
+        return sb.toString().trim()
+    }
+
+    /** Error ko chhote Hindi vaakya mein samjhao (bolne ke liye). */
+    fun explain(m: String): String {
+        val s = m.lowercase()
+        return when {
+            "credit" in s || "billing" in s -> "Claude में credit नहीं है।"
+            "401" in s || "api key not valid" in s || "invalid api key" in s || "unauthorized" in s -> "API key सही नहीं लग रही। Settings में दोबारा डालिए।"
+            "429" in s || "quota" in s || "rate limit" in s || "rate_limit" in s || "exhausted" in s -> "free limit खत्म है या अभी शून्य है। थोड़ी देर बाद या दूसरी key से कोशिश कीजिए।"
+            "404" in s || "model" in s -> "model का नाम नहीं मिला। Settings में model बदलिए।"
+            "403" in s || "permission" in s || "region" in s -> "इस key को permission या इलाके की दिक्कत है।"
+            "unable to resolve" in s || "timeout" in s || "unknownhost" in s || "failed to connect" in s -> "इंटरनेट नहीं चल रहा।"
+            else -> "Settings में Test दबाकर वजह देखिए।"
+        }
     }
 
     /** Sub-agent: ek chhota research (delegate tool ke liye). */

@@ -278,7 +278,9 @@ class KiaraService : Service() {
                     say(t.ifBlank { "हो गया।" })
                 }.onFailure {
                     history.remove(history.length() - 1)
-                    say("AI से जवाब नहीं मिला (${it.message}). इंटरनेट या API key देखिए।")
+                    val why = it.message ?: "error"
+                    Core.add("⚠ " + why, false)
+                    say("AI से जवाब नहीं मिला। " + Ai.explain(why))
                 }
             }
         }.start()
