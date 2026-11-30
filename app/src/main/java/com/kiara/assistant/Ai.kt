@@ -103,10 +103,70 @@ object Ai {
         return "काम हो गया।"
     }
 
-    // ---------- Gemini / Groq (OpenAI-style) ----------
+    // ---------- Gemini / Groq (OpenAI-style, streaming) ----------
+    private class Acc(var id: String = "", var name: String = "", val args: StringBuilder = StringBuilder())
+
+    /** Jawab tukdon mein aata hai; har tukda onText ko milta hai taaki bolna turant shuru ho. */
+    private fun postStream(url: String, hdr: Map<String, String>, body: JSONObject, onText: (String) -> Unit): JSONObject {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 90000; c.doOutput = true
+        c.setRequestProperty("content-type", "application/json")
+        hdr.forEach { (k, v) -> c.setRequestProperty(k, v) }
+        c.outputStream.use { it.write(body.toString().toByteArray()) }
+        val code = c.responseCode
+        if (code !in 200..299) {
+            val txt = c.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            throw AiErr(code, errMsg(txt))
+        }
+        val content = StringBuilder()
+        val accs = ArrayList<Acc>()
+        val byIdx = HashMap<Int, Acc>()
+        c.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+            while (true) {
+                val line = r.readLine() ?: break
+                if (!line.startsWith("data:")) continue
+                val d = line.removePrefix("data:").trim()
+                if (d == "[DONE]") break
+                if (d.isEmpty()) continue
+                val j = try { JSONObject(d) } catch (e: Exception) { continue }
+                val ch = j.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                val delta = ch.optJSONObject("delta") ?: continue
+                if (!delta.isNull("content")) {
+                    val t = delta.optString("content", "")
+                    if (t.isNotEmpty()) { content.append(t); onText(t) }
+                }
+                val tcs = delta.optJSONArray("tool_calls")
+                if (tcs != null) for (k in 0 until tcs.length()) {
+                    val t = tcs.getJSONObject(k)
+                    val f = t.optJSONObject("function")
+                    val id = t.optString("id", "")
+                    val nm = f?.optString("name", "") ?: ""
+                    val ag = f?.optString("arguments", "") ?: ""
+                    val acc: Acc = if (nm.isNotBlank()) Acc().also { accs.add(it); if (t.has("index")) byIdx[t.getInt("index")] = it }
+                    else (if (t.has("index")) byIdx[t.getInt("index")] else null) ?: accs.lastOrNull() ?: Acc().also { accs.add(it) }
+                    if (id.isNotBlank()) acc.id = id
+                    if (nm.isNotBlank()) acc.name = nm
+                    acc.args.append(ag)
+                }
+            }
+        }
+        val msg = JSONObject().put("role", "assistant")
+        msg.put("content", if (content.isEmpty()) JSONObject.NULL else content.toString())
+        if (accs.isNotEmpty()) {
+            val arr = JSONArray()
+            accs.forEachIndexed { i, a ->
+                if (a.id.isBlank()) a.id = "call_$i"
+                arr.put(JSONObject().put("id", a.id).put("type", "function")
+                    .put("function", JSONObject().put("name", a.name).put("arguments", a.args.toString().ifBlank { "{}" })))
+            }
+            msg.put("tool_calls", arr)
+        }
+        return msg
+    }
+
     private fun loopOpenAi(
         url: String, key: String, model: String, system: String, history: JSONArray, schema: JSONArray,
-        run: ((String, JSONObject) -> String)?, maxSteps: Int
+        run: ((String, JSONObject) -> String)?, maxSteps: Int, onText: ((String) -> Unit)? = null
     ): String {
         val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", system))
         for (i in 0 until history.length()) msgs.put(history.getJSONObject(i))
@@ -128,10 +188,13 @@ object Ai {
         for (step in 0 until maxSteps) {
             val body = JSONObject().put("model", model).put("messages", msgs).put("max_tokens", 800)
             if (useTools) body.put("tools", tools)
-            val resp = try { post(url, hdr, body) } catch (e: Exception) {
-                if (useTools && step == 0 && e is AiErr && e.code == 400) { useTools = false; body.remove("tools"); post(url, hdr, body) } else throw e
+            if (onText != null) body.put("stream", true)
+            fun call(): JSONObject =
+                if (onText != null) postStream(url, hdr, body, onText)
+                else post(url, hdr, body).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+            val msg = try { call() } catch (e: Exception) {
+                if (useTools && step == 0 && e is AiErr && e.code == 400) { useTools = false; body.remove("tools"); call() } else throw e
             }
-            val msg = resp.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
             msgs.put(msg)
             val calls = msg.optJSONArray("tool_calls")
             if (calls == null || calls.length() == 0 || run == null) {
@@ -203,12 +266,15 @@ object Ai {
         return sequence { yieldAll(st); yieldAll(discover(pr, p).filter { it !in st }) }
     }
 
-    /** Pehle chuna hua AI, na chale to dusre model aur dusre provider, jab tak koi chal na jaye. */
+    /**
+     * Smart routing: halki baat (light) Groq se (tez), tools wale kaam Gemini se. Na chale to dusra model/provider.
+     * onText: jawab ke tukde, taaki Kiara pehla vaakya milte hi bolna shuru kar de.
+     */
     fun agent(
-        pr: Prefs, name: String, history: JSONArray, memory: String, schema: JSONArray,
-        run: (String, JSONObject) -> String
+        pr: Prefs, name: String, history: JSONArray, memory: String, schema: JSONArray, light: Boolean,
+        onText: (String) -> Unit, run: (String, JSONObject) -> String
     ): Result<String> = runCatching {
-        val provs = pr.providers()
+        val provs = pr.providers(light && pr.flag("route"))
         if (provs.isEmpty()) error("API key नहीं है")
         val sys = system(name) + now() + memory
         val errs = ArrayList<String>()
@@ -216,8 +282,8 @@ object Ai {
             for (m in candidates(pr, p)) {
                 try {
                     val out = if (p == "anthropic")
-                        loopAnthropic(pr.key(p), m, sys, history, JSONArray(schema.toString()).put(webTool()), run, 10)
-                    else loopOpenAi(url(p), pr.key(p), m, sys, history, schema, run, 10)
+                        loopAnthropic(pr.key(p), m, sys, history, JSONArray(schema.toString()).put(webTool()), run, 10).also { onText(it) }
+                    else loopOpenAi(url(p), pr.key(p), m, sys, history, schema, run, 10, onText)
                     pr.put("m_ok_$p", m)
                     return@runCatching out
                 } catch (e: AiErr) {

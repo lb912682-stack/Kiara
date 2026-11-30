@@ -89,6 +89,11 @@ class MainActivity : Activity() {
         status.text = if (KiaraService.instance == null) "Tap to Talk" else Core.statusText
         applyCharacter()
         refreshBtn()
+        if (pr.flag("autostart") && !pr.flag("user_stopped", false) && KiaraService.instance == null &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            startForegroundService(Intent(this, KiaraService::class.java))
+            ui.postDelayed({ refreshBtn() }, 900)
+        }
     }
 
     override fun onStop() { Core.listener = null; Core.status = null; Core.orb = null; super.onStop() }
@@ -114,6 +119,7 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             toast("पहले माइक की permission दीजिए"); requestPerms(); return
         }
+        pr.put("user_stopped", "0")
         startForegroundService(Intent(this, KiaraService::class.java))
         ui.postDelayed({ KiaraService.instance?.let(f); refreshBtn() }, 1800)
     }
@@ -123,6 +129,7 @@ class MainActivity : Activity() {
 
     private fun toggleService() {
         if (KiaraService.instance != null) {
+            pr.put("user_stopped", "1")
             stopService(Intent(this, KiaraService::class.java)); status.text = "Tap to Talk"; ui.postDelayed({ refreshBtn() }, 400)
         } else withService { }
     }
@@ -294,6 +301,7 @@ class MainActivity : Activity() {
         section("AI SETTINGS")
         row("🔑", "Connections", "Gemini (free), Groq (free), Claude keys") { connectionsDialog() }
         row("🔎", "Test AI", "जाँचो कि AI चल रहा है या नहीं") { runTest() }
+        row("⚡", "Speed & sound", "तेज़ जवाब, बीच में रोकना, ting-tong आवाज़") { speedDialog() }
         row("🎙", "Voice & language", "आवाज़, pitch, speed, सुनने की भाषा") { voiceDialog() }
         row("🏷", "Name & wake word", "असिस्टेंट का नाम जिससे वो जागे") { nameDialog() }
         row("🧠", "Chats & memory", "याद रखी बातें, chat साफ़ करें") { memoryDialog() }
@@ -301,8 +309,8 @@ class MainActivity : Activity() {
         row("🎨", "Look & feel", "Character बदलो: emoji ya gallery photo") { characterDialog() }
         row("📱", "Phone control", "Screen control, तैरता बटन, permissions") { phoneDialog() }
         section("ABOUT")
-        row("ℹ", "About Kiara", "v2.2") {
-            AlertDialog.Builder(this).setTitle("Kiara v2.2")
+        row("ℹ", "About Kiara", "v3.0") {
+            AlertDialog.Builder(this).setTitle("Kiara v3.0")
                 .setMessage("Hamesha sunne wali voice assistant.\n\nFree AI: Gemini aur Groq.\nTools: phone control, mausam, Wikipedia, screen dekhna, memory, multi-agent.")
                 .setPositiveButton("OK", null).show()
         }
@@ -348,6 +356,40 @@ class MainActivity : Activity() {
             val r = Ai.test(pr)
             ui.post { AlertDialog.Builder(this).setTitle("🔎 Test result").setMessage(r).setPositiveButton("OK", null).show() }
         }.start()
+    }
+
+    private fun speedDialog() {
+        val box = boxView()
+        val sc = ScrollView(this).apply { addView(box) }
+        fun check(t: String, k: String): CheckBox {
+            val c = CheckBox(this).apply { text = t; isChecked = pr.flag(k) }
+            box.addView(c); return c
+        }
+        val ack = check("तुरंत \"जी, देखती हूँ\" बोलो (इंतज़ार कम लगे)", "ack")
+        val barge = check("बोलते समय \"रुको\" या \"Kiara\" बोलकर रोक सकूँ", "barge")
+        val route = check("Smart routing: आसान बातें Groq (तेज़), बाकी Gemini", "route")
+        val auto = check("ऐप खोलते ही Kiara अपने आप चालू (और phone चालू होने पर याद)", "autostart")
+        box.addView(small("सुनते समय की ting-tong आवाज़"))
+        val levels = listOf(
+            "0" to "बंद मत करो",
+            "1" to "System sound बंद करो (सुझाया हुआ)",
+            "2" to "System + Notification बंद (ज़्यादा असरदार)"
+        )
+        val sp = Spinner(this)
+        sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, levels.map { it.second })
+        sp.setSelection(levels.indexOfFirst { it.first == pr.get("beep", "1") }.coerceAtLeast(0))
+        box.addView(sp)
+        box.addView(small("ध्यान: कुछ phones पर इससे notification की आवाज़ भी बंद रहती है। Call आने पर Kiara आवाज़ खुद वापस चालू कर देती है।"))
+        AlertDialog.Builder(this).setTitle("⚡ Speed & sound").setView(sc)
+            .setPositiveButton("Save") { _, _ ->
+                pr.put("ack", if (ack.isChecked) "1" else "0")
+                pr.put("barge", if (barge.isChecked) "1" else "0")
+                pr.put("route", if (route.isChecked) "1" else "0")
+                pr.put("autostart", if (auto.isChecked) "1" else "0")
+                pr.put("beep", levels[sp.selectedItemPosition].first)
+                KiaraService.instance?.applyFlags()
+                toast("सेव हो गया ✅")
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun nameDialog() {

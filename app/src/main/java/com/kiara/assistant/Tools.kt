@@ -40,8 +40,8 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
             .put("input_schema", JSONObject().put("type", "object").put("properties", p).put("required", JSONArray(r)))
 
     val schema: JSONArray = JSONArray().apply {
-        put(tool("set_alarm", "Alarm lagao (24 ghante format).", JSONObject().put("hour", num("0-23")).put("minute", num("0-59")), listOf("hour", "minute")))
-        put(tool("set_timer", "Timer lagao.", JSONObject().put("seconds", num("kitne second")), listOf("seconds")))
+        put(tool("set_alarm", "Alarm lagao (24 ghante format).", JSONObject().put("hour", num("0-23")).put("minute", num("0-59")).put("message", str("yaad dilane wali baat (optional)")), listOf("hour", "minute")))
+        put(tool("set_timer", "Timer lagao.", JSONObject().put("seconds", num("kitne second")).put("message", str("yaad dilane wali baat (optional)")), listOf("seconds")))
         put(tool("torch", "Flashlight on/off.", JSONObject().put("on", bool("true=chalu")), listOf("on")))
         put(tool("volume", "Volume badlo.", JSONObject().put("action", str("up, down, max ya mute")), listOf("action")))
         put(tool("open_app", "Phone ka installed app kholo. Naam English mein (whatsapp, youtube, chrome, settings, camera, gmail...).", JSONObject().put("name", str("app ka naam")), listOf("name")))
@@ -111,9 +111,9 @@ class Tools(private val a: Context, private val c: Commands, private val ui: Han
     private fun execute(n: String, i: JSONObject): String = when (n) {
         "set_alarm" -> ok(c.go(Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, i.getInt("hour")).putExtra(AlarmClock.EXTRA_MINUTES, i.optInt("minute", 0))
-            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)))
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true).putExtra(AlarmClock.EXTRA_MESSAGE, i.optString("message", "Kiara"))))
         "set_timer" -> ok(c.go(Intent(AlarmClock.ACTION_SET_TIMER)
-            .putExtra(AlarmClock.EXTRA_LENGTH, i.getInt("seconds")).putExtra(AlarmClock.EXTRA_SKIP_UI, true)))
+            .putExtra(AlarmClock.EXTRA_LENGTH, i.getInt("seconds")).putExtra(AlarmClock.EXTRA_SKIP_UI, true).putExtra(AlarmClock.EXTRA_MESSAGE, i.optString("message", "Kiara"))))
         "torch" -> c.torch(i.getBoolean("on"))
         "volume" -> {
             val st = AudioManager.STREAM_MUSIC

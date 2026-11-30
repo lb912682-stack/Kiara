@@ -30,10 +30,13 @@ class Prefs(ctx: Context) {
         return listOf("gemini", "groq", "anthropic").firstOrNull { key(it).isNotBlank() } ?: ""
     }
 
-    /** Jinki key hai wo sab provider; chuna hua pehle. */
-    fun providers(): List<String> {
-        val first = provider()
+    fun flag(k: String, d: Boolean = true): Boolean = get(k, if (d) "1" else "0") == "1"
+
+    /** Jinki key hai wo sab provider. Aapne khud chuna ho to wahi pehle; Auto mein: halki baat Groq (tez), baaki Gemini. */
+    fun providers(light: Boolean = false): List<String> {
         val all = listOf("gemini", "groq", "anthropic").filter { key(it).isNotBlank() }
-        return if (first.isBlank()) all else listOf(first) + all.filter { it != first }
+        val chosen = get("provider")
+        if (chosen.isNotBlank() && key(chosen).isNotBlank()) return listOf(chosen) + all.filter { it != chosen }
+        return if (light) all.sortedBy { if (it == "groq") 0 else 1 } else all
     }
 }

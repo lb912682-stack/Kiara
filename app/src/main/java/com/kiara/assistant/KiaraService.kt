@@ -17,11 +17,12 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
-import android.os.Bundle
 import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Settings
@@ -37,8 +38,8 @@ import java.util.Locale
 import kotlin.math.sqrt
 
 /**
- * Kiara ka dil: foreground service jo hamesha sunti hai, naam bolne par jagti hai,
- * AI agent se kaam karti hai, call aane par naam bolti hai, aur shake par jag jaati hai.
+ * Kiara ka dil: hamesha sunti hai, naam bolne par jagti hai, AI se kaam karti hai.
+ * Jawab streaming se aata hai aur pehla vaakya milte hi bolna shuru; bolte waqt "rukо" kehkar rok sakte ho.
  */
 class KiaraService : Service() {
 
@@ -51,6 +52,7 @@ class KiaraService : Service() {
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
+    private var sessionDuringSpeech = false
     private var speaking = false
     private var awakeUntil = 0L
     private var ringing = false
@@ -62,6 +64,22 @@ class KiaraService : Service() {
     private var sm: SensorManager? = null
     private var lastShake = 0L
     private var shakes = 0
+
+    // bolne ki line (streaming)
+    private var pending = 0
+    private var streamOpen = false
+    private val streamBuf = StringBuilder()
+    private var spokeStream = false
+    private var gen = 0
+    private var seq = 0
+
+    private val am by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val heavyRe = Regex(
+        "alarm|timer|call|message|sms|whatsapp|kholo|khol|open|screen|tap|type|wifi|bluetooth|torch|volume|music|play|search|weather|mausam|" +
+        "yaad|remember|remind|note|file|copy|setting|brightness|silent|vibrate|photo|camera|अलार्म|टाइमर|कॉल|मैसेज|खोल|स्क्रीन|मौसम|याद|नोट|" +
+        "सेटिंग|चला|रिमाइंडर|ब्राइटनेस|कैमरा|और|फिर|\\band\\b|\\bthen\\b|\\baur\\b|\\bphir\\b"
+    )
+    private val acks = arrayOf("जी, देखती हूँ।", "ठीक है।", "एक सेकंड।", "जी।", "अभी करती हूँ।")
 
     override fun onBind(i: Intent?): IBinder? = null
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int = START_STICKY
@@ -80,17 +98,21 @@ class KiaraService : Service() {
         registerPhone()
         registerShake()
         if (Settings.canDrawOverlays(this)) overlay = Overlay(this) { onBubbleTap() }
+        applyFlags()
         Core.setStatus("सुन रही हूँ... \"${assistantName()}\" बोलकर बुलाइए")
         startListening()
     }
 
     override fun onDestroy() {
         instance = null
+        mute(AudioManager.STREAM_SYSTEM, false)
+        mute(AudioManager.STREAM_NOTIFICATION, false)
         overlay?.remove()
         sm?.unregisterListener(shakeL)
         try { unregisterReceiver(phoneRx) } catch (e: Exception) {}
         recognizer?.destroy()
         if (::tts.isInitialized) tts.shutdown()
+        Core.setOrb("idle")
         Core.setStatus("बंद है")
         super.onDestroy()
     }
@@ -111,26 +133,38 @@ class KiaraService : Service() {
     private fun wakeWords(): List<String> {
         val l = (prefs.getString("wake", Core.DEFAULT_WAKE) ?: Core.DEFAULT_WAKE)
             .lowercase().split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        // Hindi recognizer Devanagari deta hai, isliye kiara ke saath uske hindi roop bhi jodo
         return if (l.contains("kiara")) (l + Core.DEFAULT_WAKE.split(",")).distinct() else l
     }
 
-    private fun assistantName(): String =
-        (wakeWords().firstOrNull() ?: "kiara").replaceFirstChar { it.uppercase() }
+    private fun assistantName(): String = (wakeWords().firstOrNull() ?: "kiara").replaceFirstChar { it.uppercase() }
+
+    // ---------- ting-tong awaaz ----------
+    private fun mute(stream: Int, m: Boolean) {
+        try { am.adjustStreamVolume(stream, if (m) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE, 0) } catch (e: Exception) {}
+    }
+
+    /** Settings ke hisaab se sunne ki ting-tong awaaz band/chalu. */
+    fun applyFlags() {
+        val lv = pr.get("beep", "1")
+        mute(AudioManager.STREAM_SYSTEM, lv != "0")
+        mute(AudioManager.STREAM_NOTIFICATION, lv == "2")
+    }
 
     // ---------- public API (Activity se) ----------
     fun submit(t: String) { ui.post { awakeUntil = System.currentTimeMillis() + 12000; handle(t) } }
     fun listenNow() { ui.post { onBubbleTap() } }
 
     private fun onBubbleTap() {
-        if (speaking) { tts.stop(); speaking = false }
+        if (speaking) interrupt()
         awakeUntil = System.currentTimeMillis() + 10000
         Core.setStatus("बोलिए... 🎧")
         mood("listening", "🎤")
         if (!listening) startListening()
     }
 
-    // ---------- voice out ----------
+    private fun mood(state: String, emoji: String) { overlay?.state(emoji); Core.setOrb(state) }
+
+    // ---------- bolna (TTS) ----------
     private fun initTts() {
         tts = TextToSpeech(this) { st ->
             if (st != TextToSpeech.SUCCESS) { Core.setStatus("TTS शुरू नहीं हुआ"); return@TextToSpeech }
@@ -138,11 +172,10 @@ class KiaraService : Service() {
             applyVoice()
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
-                override fun onDone(id: String?) { ui.post { afterSpeak() } }
+                override fun onDone(id: String?) { ui.post { chunkDone(id) } }
                 @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) { ui.post { afterSpeak() } }
+                override fun onError(id: String?) { ui.post { chunkDone(id) } }
             })
-            ttsReady = true
             say("नमस्ते! मैं ${assistantName()} हूँ। मेरा नाम बोलकर कुछ भी कहिए।")
         }
     }
@@ -164,27 +197,89 @@ class KiaraService : Service() {
         tts.setSpeechRate(pr.getF("rate", 0.93f))
     }
 
-    private fun mood(state: String, emoji: String) { overlay?.state(emoji); Core.setOrb(state) }
+    private fun newTurn() {
+        gen++
+        if (ttsReady) tts.stop()
+        pending = 0; streamOpen = false; streamBuf.setLength(0); spokeStream = false
+    }
 
-    fun say(t: String) {
-        Core.add(t, false)
-        mood("speaking", "💬")
-        if (!ttsReady) { afterSpeak(); return }
-        speaking = true
-        stopListening()
-        Core.setStatus("बोल रही हूँ...")
-        tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "k")
+    /** Bolte-bolte rok do (tum bol pade ho, ya orb dabaya). */
+    private fun interrupt() {
+        newTurn()
+        speaking = false
+        mood("idle", "🌸")
+    }
+
+    private fun speakChunk(s: String) {
+        val t = s.trim()
+        if (t.isEmpty() || !ttsReady) return
+        if (!speaking) {
+            speaking = true
+            if (!pr.flag("barge")) stopListening()
+            mood("speaking", "💬")
+            Core.setStatus("बोल रही हूँ...")
+        }
+        pending++
+        tts.speak(t, TextToSpeech.QUEUE_ADD, null, "g${gen}_${seq++}")
+    }
+
+    private fun chunkDone(id: String?) {
+        if (id == null || !id.startsWith("g${gen}_")) return          // purani awaaz ka signal
+        if (pending > 0) pending--
+        if (pending == 0 && !streamOpen) afterSpeak()
     }
 
     private fun afterSpeak() {
         speaking = false
         mood("idle", "🌸")
-        awakeUntil = System.currentTimeMillis() + 10000      // conversation mode: follow-up bina naam ke
+        awakeUntil = System.currentTimeMillis() + 10000      // conversation mode
         Core.setStatus("सुन रही हूँ... \"${assistantName()}\" बोलकर बुलाइए")
-        ui.postDelayed({ startListening() }, 400)
+        ui.postDelayed({ startListening() }, 250)
     }
 
-    // ---------- voice in (hamesha sunna) ----------
+    /** Poora jawab ek saath bolna (chhote local jawab). */
+    fun say(t: String) {
+        Core.add(t, false)
+        streamOpen = false
+        if (!ttsReady) { afterSpeak(); return }
+        speakChunk(t)
+    }
+
+    // ---------- streaming: tukde aate hi bolna ----------
+    private fun feed(chunk: String) { streamBuf.append(chunk); drain(false) }
+
+    private fun drain(last: Boolean) {
+        while (true) {
+            val s = streamBuf.toString()
+            var cut = -1
+            for (i in s.indices) {
+                val ch = s[i]
+                if (ch == '।' || ch == '?' || ch == '!' || ch == '\n') { cut = i; break }
+                if (ch == '.' && i + 1 < s.length && s[i + 1].isWhitespace()) { cut = i; break }
+            }
+            if (cut < 0 && s.length > 140) { val sp = s.lastIndexOf(' ', 120); if (sp > 40) cut = sp }
+            if (cut < 0) break
+            val sentence = s.substring(0, cut + 1).trim()
+            streamBuf.delete(0, cut + 1)
+            if (sentence.any { it.isLetterOrDigit() }) { spokeStream = true; speakChunk(sentence) }
+        }
+        if (last) {
+            val rest = streamBuf.toString().trim()
+            streamBuf.setLength(0)
+            if (rest.any { it.isLetterOrDigit() }) { spokeStream = true; speakChunk(rest) }
+        }
+    }
+
+    private fun finishStream(full: String) {
+        drain(true)
+        streamOpen = false
+        val text = full.ifBlank { "हो गया।" }
+        Core.add(text, false)
+        if (!spokeStream) speakChunk(text)
+        if (pending == 0) afterSpeak()
+    }
+
+    // ---------- sunna (hamesha) ----------
     private val rl = object : RecognitionListener {
         override fun onReadyForSpeech(p: Bundle?) {}
         override fun onBeginningOfSpeech() {}
@@ -196,21 +291,22 @@ class KiaraService : Service() {
         override fun onResults(r: Bundle?) {
             listening = false
             val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-            if (t.isNotEmpty()) onHeard(t)
-            restart(300)
+            if (t.isNotEmpty()) onHeard(t, sessionDuringSpeech || speaking)
+            restart(150)
         }
         override fun onError(e: Int) {
             listening = false
             if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { Core.setStatus("माइक की permission दीजिए"); return }
             if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) recognizer?.cancel()
-            restart(if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 300 else 1500)
+            restart(if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 150 else 1200)
         }
     }
 
-    private fun restart(ms: Long) { if (!speaking) ui.postDelayed({ startListening() }, ms) }
+    private fun restart(ms: Long) { if (!speaking || pr.flag("barge")) ui.postDelayed({ startListening() }, ms) }
 
     private fun startListening() {
-        if (listening || speaking) return
+        if (listening) return
+        if (speaking && !pr.flag("barge")) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) { Core.setStatus("इस फोन में Google speech service नहीं है"); return }
         if (recognizer == null) recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(rl) }
@@ -218,40 +314,60 @@ class KiaraService : Service() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, pr.get("stt", "hi-IN"))
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)       // bolna rukte hi jaldi samjho
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
         }
+        sessionDuringSpeech = speaking
         listening = true
         recognizer?.startListening(i)
     }
 
     private fun stopListening() { recognizer?.cancel(); listening = false }
 
-    private fun onHeard(text: String) {
+    private fun stripWake(text: String, hit: String) =
+        text.replace(Regex(Regex.escape(hit), RegexOption.IGNORE_CASE), "").trim(' ', ',', '.', '।', '!', '?')
+
+    private fun onHeard(text: String, echoRisk: Boolean) {
         val low = text.lowercase(Locale.getDefault())
+        val hit = wakeWords().firstOrNull { low.contains(it) }
+
+        // Kiara bol rahi thi: apni hi awaaz ko command na samjho. Sirf "rukо" ya naam sunkar roko.
+        if (echoRisk) {
+            if (!pr.flag("barge")) return
+            val short = low.trim().split(Regex("\\s+")).size <= 4
+            val stopW = short && Regex("रुको|ruko|stop|चुप|chup|बस|\\bbas\\b").containsMatchIn(low)
+            if (hit == null && !stopW) return
+            if (speaking) interrupt()
+            awakeUntil = System.currentTimeMillis() + 10000
+            val rest = if (hit != null) stripWake(text, hit) else ""
+            if (rest.isNotBlank() && !stopW) handle(rest) else Core.setStatus("बोलिए... 🎧")
+            return
+        }
+
         if (ringing) {
             if (Regex("उठा|utha|pick|receive|हाँ|हां|haan|ले लो|le lo").containsMatchIn(low)) {
-                say(if (tools.answer() == "answered") "कॉल उठा लिया।" else "कॉल नहीं उठा पाई।"); return
+                newTurn(); say(if (tools.answer() == "answered") "कॉल उठा लिया।" else "कॉल नहीं उठा पाई।"); return
             }
             if (Regex("काट|kaat|kato|reject|decline|cut|नहीं|nahi").containsMatchIn(low)) {
-                say(if (tools.end() == "ended") "कॉल काट दिया।" else "कॉल नहीं कट पाया।"); return
+                newTurn(); say(if (tools.end() == "ended") "कॉल काट दिया।" else "कॉल नहीं कट पाया।"); return
             }
         }
-        val hit = wakeWords().firstOrNull { low.contains(it) }
         val now = System.currentTimeMillis()
         if (hit == null && now > awakeUntil) return          // naam nahi bola, ignore
-        var cmd = if (hit != null) text.replace(Regex(Regex.escape(hit), RegexOption.IGNORE_CASE), "") else text
-        cmd = cmd.trim(' ', ',', '.', '।', '!', '?')
-        if (cmd.isBlank()) { awakeUntil = now + 10000; say("जी, बोलिए।"); return }
+        val cmd = if (hit != null) stripWake(text, hit) else text.trim(' ', ',', '.', '।', '!', '?')
+        if (cmd.isBlank()) { awakeUntil = now + 10000; newTurn(); say("जी, बोलिए।"); return }
         awakeUntil = now + 12000
         handle(cmd)
     }
 
-    // ---------- brain ----------
+    // ---------- dimaag ----------
     private fun handle(raw: String) {
+        newTurn()
         Core.add(raw, true)
         val low = raw.lowercase()
         val toks = low.split(Regex("\\s+"))
         if (toks.size <= 3 && toks.any { it in setOf("stop", "ruko", "रुको", "chup", "चुप") }) {
-            tts.stop(); speaking = false; awakeUntil = 0; say("ठीक है।"); return
+            awakeUntil = 0; say("ठीक है।"); return
         }
         val key = pr.provider()
         val compound = Regex("(\\band\\b|\\bthen\\b|\\baur\\b|\\bphir\\b|और|फिर|,)").containsMatchIn(low)
@@ -264,18 +380,23 @@ class KiaraService : Service() {
         val key = pr.provider()
         if (key.isBlank()) { say("इस काम के लिए AI चाहिए। ऐप में Settings, फिर Connections में Gemini या Groq की free key डालिए।"); return }
         Core.setStatus("सोच रही हूँ... 💭"); mood("thinking", "💭")
+        val my = gen
+        streamOpen = true; streamBuf.setLength(0); spokeStream = false
         history.put(JSONObject().put("role", "user").put("content", q))
-        while (history.length() > 10) history.remove(0)
+        while (history.length() > 12) history.remove(0)
         while (history.length() > 0 && history.getJSONObject(0).getString("role") != "user") history.remove(0)
         val snap = JSONArray(history.toString())
         val mem = tools.memoryText()
         val name = assistantName()
+        val light = !heavyRe.containsMatchIn(q.lowercase())
+        if (pr.flag("ack") && q.length > 15) speakChunk(acks[(System.currentTimeMillis() % acks.size).toInt()])   // turant jawab, intezaar na lage
         Thread {
-            val r = Ai.agent(pr, name, snap, mem, tools.schema) { n, i -> tools.run(n, i) }
+            val r = Ai.agent(pr, name, snap, mem, tools.schema, light, { chunk -> ui.post { if (my == gen) feed(chunk) } }) { n, i -> tools.run(n, i) }
             ui.post {
+                if (my != gen) return@post             // beech mein rok diya gaya tha
                 r.onSuccess { t ->
                     history.put(JSONObject().put("role", "assistant").put("content", t))
-                    say(t.ifBlank { "हो गया।" })
+                    finishStream(t)
                 }.onFailure {
                     history.remove(history.length() - 1)
                     val why = it.message ?: "error"
@@ -292,12 +413,14 @@ class KiaraService : Service() {
             when (i.getStringExtra(TelephonyManager.EXTRA_STATE)) {
                 TelephonyManager.EXTRA_STATE_RINGING -> {
                     ringing = true
+                    // call ki ghanti band na ho: ting-tong mute hataao
+                    mute(AudioManager.STREAM_SYSTEM, false); mute(AudioManager.STREAM_NOTIFICATION, false)
                     @Suppress("DEPRECATION")
                     val n = i.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
                     if (n != null && !announced) { announced = true; announce(n) }
                     else if (!announced) ui.postDelayed({ if (ringing && !announced) { announced = true; announce(null) } }, 1500)
                 }
-                else -> { ringing = false; announced = false }
+                else -> { if (ringing) applyFlags(); ringing = false; announced = false }
             }
         }
     }
@@ -318,6 +441,7 @@ class KiaraService : Service() {
 
     private fun announce(num: String?) {
         val who = if (num == null) "किसी का" else (lookupName(num) ?: num.filter { it.isDigit() }.toCharArray().joinToString(" ")) + " का"
+        newTurn()
         say("$who कॉल आ रहा है। उठाऊँ या काटूँ?")
     }
 

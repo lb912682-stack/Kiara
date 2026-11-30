@@ -57,6 +57,12 @@ class Commands(private val a: Context) {
         "मैसेज", "एसएमएस", "संदेश", "भेजो", "भेज", "दो", "करो", "लिखो", "बोलो", "कि", "की", "व्हाट्सएप", "वाट्सएप", "पर"
     )
 
+    private val remJunk = setOf(
+        "mujhe", "mujhko", "muje", "ko", "ki", "ka", "ke", "yaad", "dilana", "dila", "dilao", "dilado", "dena", "do", "karo", "kar",
+        "remind", "me", "reminder", "set", "baad", "to", "please", "kal", "aaj", "mein", "phir",
+        "मुझे", "को", "याद", "दिलाना", "दिला", "दिलाओ", "करो", "रिमाइंडर", "में", "की", "का", "के", "तो", "बाद", "फिर", "कल", "आज"
+    )
+
     private val yes = setOf("haan", "han", "ha", "yes", "ok", "okay", "हाँ", "हां", "हा", "जी", "भेजो", "bhejo", "bhej")
 
     fun granted(p: String) = a.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
@@ -81,6 +87,77 @@ class Commands(private val a: Context) {
         pending?.let { p ->
             pending = null
             return if (toks.any { it in yes }) sendSms(p) else "ठीक है, संदेश रद्द कर दिया।"
+        }
+
+        // --- Reminder (phone ki clock se, phone sote mein bhi bajega) ---
+        if (has("yaad dila", "याद दिला", "remind", "रिमाइंडर")) {
+            val tm = Regex("(\\d+)\\s*(minute|min|मिनट|second|sec|सेकंड|ghant|hour|घंट|घण्ट)").find(s)
+            val at = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*(baje|बजे)").find(s)
+            var rest = s
+            if (tm != null) rest = rest.replace(tm.value, " ")
+            if (at != null) rest = rest.replace(at.value, " ")
+            val what = stripEdges(rest, remJunk).ifBlank { "Kiara reminder" }
+            if (tm != null) {
+                val n = tm.groupValues[1].toInt()
+                val u = tm.groupValues[2]
+                val secs = when {
+                    u.startsWith("sec") || u.startsWith("सेक") -> n
+                    u.startsWith("ghant") || u.startsWith("hour") || u.startsWith("घ") -> n * 3600
+                    else -> n * 60
+                }
+                val i = Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true).putExtra(AlarmClock.EXTRA_MESSAGE, what)
+                return if (go(i)) "ठीक है, $n ${tm.groupValues[2]} बाद याद दिलाऊँगी: $what।" else "रिमाइंडर नहीं लग पाया।"
+            }
+            if (at != null) {
+                var h = at.groupValues[1].toInt()
+                val min = at.groupValues[2].ifEmpty { "0" }.toInt()
+                if ((tk("pm", "shaam", "sham", "raat", "dopahar") || has("शाम", "रात", "दोपहर")) && h < 12) h += 12
+                if (h > 23) return "समय सही नहीं लगा, दोबारा बोलिए।"
+                val i = Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true).putExtra(AlarmClock.EXTRA_MESSAGE, what)
+                return if (go(i)) "ठीक है, $h बजकर $min मिनट पर याद दिलाऊँगी: $what।" else "रिमाइंडर नहीं लग पाया।"
+            }
+            return "कितनी देर बाद या कितने बजे याद दिलाऊँ?"
+        }
+
+        // --- Brightness ---
+        if (has("brightness", "ब्राइटनेस", "roshni", "रोशनी")) {
+            if (!Settings.System.canWrite(a)) {
+                go(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + a.packageName)))
+                return "ब्राइटनेस बदलने की permission दीजिए, फिर दोबारा बोलिए।"
+            }
+            val pct = Regex("(\\d{1,3})").find(s)?.groupValues?.get(1)?.toInt()
+            val cur = Settings.System.getInt(a.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            val n = when {
+                pct != null -> pct.coerceIn(1, 100) * 255 / 100
+                has("full", "max", "फुल", "मैक्स") -> 255
+                has("kam", "कम", "down", "decrease", "घटा", "dim") -> maxOf(10, cur - 70)
+                else -> minOf(255, cur + 70)
+            }
+            Settings.System.putInt(a.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(a.contentResolver, Settings.System.SCREEN_BRIGHTNESS, n)
+            return "ब्राइटनेस ${n * 100 / 255} प्रतिशत कर दी।"
+        }
+
+        // --- Silent / Vibrate / Ring mode ---
+        if (has("silent mode", "साइलेंट", "vibrate mode", "वाइब्रेट मोड", "ring mode", "normal mode", "रिंग मोड", "नॉर्मल मोड")) {
+            val mode = when {
+                has("vibrate", "वाइब्रेट") -> AudioManager.RINGER_MODE_VIBRATE
+                has("silent", "साइलेंट") -> AudioManager.RINGER_MODE_SILENT
+                else -> AudioManager.RINGER_MODE_NORMAL
+            }
+            return try {
+                am.ringerMode = mode
+                when (mode) {
+                    AudioManager.RINGER_MODE_VIBRATE -> "वाइब्रेट मोड चालू।"
+                    AudioManager.RINGER_MODE_SILENT -> "साइलेंट मोड चालू।"
+                    else -> "रिंग मोड चालू।"
+                }
+            } catch (e: Exception) {
+                go(Intent(Settings.ACTION_SOUND_SETTINGS))
+                "इसके लिए Do Not Disturb की permission चाहिए, sound settings खोल दी।"
+            }
         }
 
         // --- Timer / Alarm ---
@@ -243,12 +320,28 @@ class Commands(private val a: Context) {
 
     fun findNumber(name: String): String? {
         if (!granted(Manifest.permission.READ_CONTACTS)) return null
-        val p = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
-        val c = a.contentResolver.query(
-            p, arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$name%"), null
-        ) ?: return null
-        c.use { return if (it.moveToFirst()) it.getString(0) else null }
+        val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+        val nameCol = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+        a.contentResolver.query(uri, arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER), "$nameCol LIKE ?", arrayOf("%$name%"), null)?.use {
+            if (it.moveToFirst()) return it.getString(0)
+        }
+        // Hindi/English naam ka mel (jaise "मम्मी" = "Mummy")
+        val q = Hindi.skeleton(name)
+        if (q.isEmpty()) return null
+        var exact: String? = null
+        var starts: String? = null
+        var contains: String? = null
+        a.contentResolver.query(uri, arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER, nameCol), null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val sk = Hindi.skeleton(c.getString(1) ?: "")
+                if (sk.isEmpty()) continue
+                val num = c.getString(0)
+                if (sk == q) { if (exact == null) exact = num }
+                else if (q.length >= 2 && sk.startsWith(q)) { if (starts == null) starts = num }
+                else if (q.length >= 3 && sk.contains(q)) { if (contains == null) contains = num }
+            }
+        }
+        return exact ?: starts ?: contains
     }
 
     fun sendSms(p: Triple<String, String, String>): String {
